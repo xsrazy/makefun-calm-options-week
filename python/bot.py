@@ -199,6 +199,29 @@ def place_order(st, symbol, side, qty_text, why):
             except (TypeError, ValueError):
                 avg = None
             break
+    if filled == 0 and code < 300:
+        # Option fills are asynchronous: the POST returns accepted with
+        # filled_qty 0 and the fill lands seconds later. Poll the order
+        # list for this client_order_id before deciding it did not fill,
+        # otherwise the leg would be ordered twice.
+        for _ in range(9):
+            time.sleep(10)
+            ocode, odata = http("GET", f"{API}/v1/orders", auth=True)
+            if ocode != 200:
+                continue
+            match = next((o for o in odata.get("items", [])
+                          if o.get("client_order_id") == client_id), None)
+            if not match:
+                continue
+            try:
+                filled = float(match.get("filled_qty") or 0)
+            except (TypeError, ValueError):
+                filled = 0.0
+            if filled > 0 or str(match.get("status", "")).lower() in (
+                    "rejected", "cancelled", "canceled", "expired"):
+                log(f"order {client_id} confirmed status={match.get('status')} "
+                    f"filled={filled}")
+                break
     if filled > 0:
         st["fills"] = st.get("fills", 0) + 1
     log(f"order {client_id} {side} {qty_text} {symbol} ({why}) http={code} "
@@ -476,6 +499,21 @@ def cycle(st):
     log(f"cycle equity={equity:.2f} total={total:+.3%} day={day_ret:+.3%} "
         f"fills={st.get('fills', 0)} seq={st.get('seq', 0)} pos={held} "
         f"us_session={in_us_session(now)}")
+
+    # reconcile legs from positions (async fills, restarts): a leg whose
+    # position already matches its entry is filled; a closing leg with
+    # no position left is closed. Never re-order either.
+    for condor in st.get("condors", []):
+        for leg in condor["legs"]:
+            qty = pos.get(leg["symbol"], 0.0)
+            want = condor["qty"] if leg["side"] == "buy" else -condor["qty"]
+            if not leg["filled"] and abs(qty - want) < 0.001:
+                leg["filled"] = True
+                log(f"reconcile {condor['id']} {leg['symbol']} already filled")
+            if (condor["status"] == "closing" and leg["filled"]
+                    and not leg["closed"] and abs(qty) < 0.001):
+                leg["closed"] = True
+                log(f"reconcile {condor['id']} {leg['symbol']} already closed")
 
     # reconcile: a condor seen in positions, now absent, was closed outside
     for condor in st.get("condors", []):
