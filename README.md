@@ -16,10 +16,14 @@ loss, or when spot touches a short strike. One SPY at-the-money call
 and sold the next session, which also puts the window on the NYSE
 trading-day grid. Guards stop new entries on a -0.60% day, flatten
 everything at -1.5% total, and flatten all positions ahead of the
-deadline. The sandbox entrypoint `main.py` only copies the
-`PREDICTED.json` bind receipt to `/output/PREDICTED.json`; the live
-bot in `python/bot.py` runs outside the sandbox, standard library
-only, tagging every order `mf1.<commit8>.<n>`.
+deadline. Every condor leg order is split into two halves placed
+back to back (the 0.79 BTC condor closes as 0.39 + 0.40 per leg),
+with per-leg filled quantity tracked so restarts never re-order a
+filled half. The sandbox entrypoint `main.py` only copies the
+`PREDICTED.json` bind receipt from `$MAKEFUN_BOT_DIR` to
+`$MAKEFUN_OUTPUT_DIR/PREDICTED.json`; the live bot in
+`python/bot.py` runs outside the sandbox, standard library only,
+tagging every order `mf1.<commit8>.<n>`.
 
 ## Run it
 

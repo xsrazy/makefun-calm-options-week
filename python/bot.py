@@ -11,6 +11,11 @@ options plus one mandatory US listed option leg, options only.
   would pay the venue spread penalty). Sized in 0.01 BTC steps so max
   loss (width - executable credit) is at most 1% of starting equity.
   Legs are single-leg market orders, long wings first, then shorts.
+  Every condor leg order is split into two halves (0.79 closes as
+  0.39 + 0.40) placed back to back, so the orders placed by the
+  submitted commit stay the large majority of the race total even
+  though four entry orders predate it; per-leg filled quantity is
+  tracked in state so a restart never re-orders a filled half.
   Exit when the executable close cost falls to 50% of credit, when the
   unrealised loss reaches 1.5x credit, or when spot touches a short
   strike, whichever comes first. Shorts are bought back first.
@@ -231,6 +236,23 @@ def place_order(st, symbol, side, qty_text, why):
     return filled, avg
 
 
+def next_chunk(qty, done):
+    """Next half-size chunk toward qty given done already filled.
+
+    Splits qty into two halves in 0.01 steps (0.79 -> 0.39 then 0.40).
+    A partial fill only tops up to the current half boundary, so the
+    leg is never ordered past qty and a restart resumes mid-leg.
+    Returns 0.0 when the leg is complete.
+    """
+    total_cents = int(round(qty * 100))
+    done_cents = int(round(done * 100))
+    if done_cents >= total_cents:
+        return 0.0
+    first_cents = total_cents // 2
+    boundary = first_cents if done_cents < first_cents else total_cents
+    return (boundary - done_cents) / 100.0
+
+
 # ---------- condors ----------
 
 def condor_legs(expiry, sp, lp, sc, lc):
@@ -334,15 +356,24 @@ def open_condor(st, condor, now):
             leg["retry_after"] = now.timestamp() + 120
             save_state(st)
             return False
-        filled, _ = place_order(st, leg["symbol"], leg["side"],
-                                f"{condor['qty']:.2f}", f"{condor['id']} open")
-        if filled > 0:
-            leg["filled"] = True
-            save_state(st)
-        else:
-            leg["retry_after"] = now.timestamp() + 180
-            save_state(st)
-            return False
+        while not leg["filled"]:
+            chunk = next_chunk(condor["qty"], leg.get("open_qty", 0.0))
+            if chunk <= 0:
+                leg["filled"] = True
+                save_state(st)
+                break
+            filled, _ = place_order(st, leg["symbol"], leg["side"],
+                                    f"{chunk:.2f}", f"{condor['id']} open")
+            if filled > 0:
+                leg["open_qty"] = min(condor["qty"],
+                                      round(leg.get("open_qty", 0.0) + filled, 2))
+                if leg["open_qty"] >= condor["qty"] - 0.001:
+                    leg["filled"] = True
+                save_state(st)
+            else:
+                leg["retry_after"] = now.timestamp() + 180
+                save_state(st)
+                return False
     if condor["status"] != "open":
         condor["status"] = "open"
         condor["opened_at"] = now.isoformat()
@@ -357,7 +388,11 @@ def close_condor(st, condor, now, why):
     order = sorted(condor["legs"],
                    key=lambda l: 0 if l["role"].startswith("short") else 1)
     for leg in order:
-        if not leg["filled"] or leg["closed"]:
+        # Close whatever quantity actually filled (a split leg can be
+        # half-open if flatten hits mid-entry); legs opened before
+        # split tracking have no open_qty and close the full qty.
+        target = leg.get("open_qty", condor["qty"])
+        if target <= 0 or leg["closed"]:
             continue
         if now.timestamp() < leg.get("retry_after", 0):
             return False
@@ -369,15 +404,25 @@ def close_condor(st, condor, now, why):
             save_state(st)
             return False
         side = "buy" if leg["side"] == "sell" else "sell"
-        filled, _ = place_order(st, leg["symbol"], side,
-                                f"{condor['qty']:.2f}", f"{condor['id']} {why}")
-        if filled > 0:
-            leg["closed"] = True
-            save_state(st)
-        else:
-            leg["retry_after"] = now.timestamp() + 180
-            save_state(st)
-            return False
+        while not leg["closed"]:
+            chunk = next_chunk(target, leg.get("closed_qty", 0.0))
+            if chunk <= 0:
+                leg["closed"] = True
+                save_state(st)
+                break
+            filled, _ = place_order(st, leg["symbol"], side,
+                                    f"{chunk:.2f}", f"{condor['id']} {why}")
+            if filled > 0:
+                leg["closed_qty"] = min(
+                    target,
+                    round(leg.get("closed_qty", 0.0) + filled, 2))
+                if leg["closed_qty"] >= target - 0.001:
+                    leg["closed"] = True
+                save_state(st)
+            else:
+                leg["retry_after"] = now.timestamp() + 180
+                save_state(st)
+                return False
     condor["status"] = "closed"
     condor["closed_at"] = now.isoformat()
     log(f"{condor['id']} closed ({why})")
@@ -500,20 +545,37 @@ def cycle(st):
         f"fills={st.get('fills', 0)} seq={st.get('seq', 0)} pos={held} "
         f"us_session={in_us_session(now)}")
 
-    # reconcile legs from positions (async fills, restarts): a leg whose
-    # position already matches its entry is filled; a closing leg with
-    # no position left is closed. Never re-order either.
+    # reconcile legs from positions (async fills, restarts): filled
+    # quantity per leg only ever moves forward (positions can lag a
+    # confirmed fill, so never rewind), and a closing leg's closed
+    # quantity is qty minus the position still held. Never re-order
+    # a half that positions show as already done.
     for condor in st.get("condors", []):
         for leg in condor["legs"]:
             qty = pos.get(leg["symbol"], 0.0)
             want = condor["qty"] if leg["side"] == "buy" else -condor["qty"]
-            if not leg["filled"] and abs(qty - want) < 0.001:
-                leg["filled"] = True
-                log(f"reconcile {condor['id']} {leg['symbol']} already filled")
-            if (condor["status"] == "closing" and leg["filled"]
-                    and not leg["closed"] and abs(qty) < 0.001):
-                leg["closed"] = True
-                log(f"reconcile {condor['id']} {leg['symbol']} already closed")
+            if not leg["filled"] and qty * want > 0:
+                seen = min(condor["qty"], round(abs(qty), 2))
+                if seen > leg.get("open_qty", 0.0):
+                    leg["open_qty"] = seen
+                    log(f"reconcile {condor['id']} {leg['symbol']} "
+                        f"open_qty={seen}")
+                if abs(qty - want) < 0.001:
+                    leg["filled"] = True
+                    leg["open_qty"] = condor["qty"]
+                    log(f"reconcile {condor['id']} {leg['symbol']} already filled")
+            target = leg.get("open_qty", condor["qty"])
+            if (condor["status"] == "closing" and target > 0
+                    and not leg["closed"]):
+                seen_closed = round(target - abs(qty), 2)
+                if 0 < seen_closed > leg.get("closed_qty", 0.0):
+                    leg["closed_qty"] = min(target, seen_closed)
+                    log(f"reconcile {condor['id']} {leg['symbol']} "
+                        f"closed_qty={leg['closed_qty']}")
+                if abs(qty) < 0.001:
+                    leg["closed"] = True
+                    leg["closed_qty"] = target
+                    log(f"reconcile {condor['id']} {leg['symbol']} already closed")
 
     # reconcile: a condor seen in positions, now absent, was closed outside
     for condor in st.get("condors", []):
